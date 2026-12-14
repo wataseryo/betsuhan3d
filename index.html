@@ -890,7 +890,7 @@ function peerRoom(){const P=window.peerjs&&window.peerjs.Peer;if(!P)return null;
  return {join:(code,role)=>new Promise((res,rej)=>{
   const opts=Object.assign({debug:0,config:{iceServers:iceServers()}},window.PEER_OPTS||{});let me=null,closed=false,done=false;const subs=[],closers=[],pres=new Map(),conns=new Map();let mine={},hub=null,tmr=null;
   const fire=ch=>subs.forEach(f=>{try{f(ch)}catch(e){console.error(e)}});
-  const closeAll=()=>{if(closed)return;closed=true;closers.forEach(f=>{try{f()}catch(e){}})};
+  const closeAll=why=>{if(closed)return;closed=true;closers.forEach(f=>{try{f(why)}catch(e){}})};
   const api={presence:async patch=>{for(const k in patch){if(patch[k]===null)delete mine[k];else mine[k]=patch[k]}flush()},
    peers:()=>[{peer:me,sameTab:true,presence:mine},...[...pres].map(([peer,presence])=>({peer,sameTab:false,presence}))],
    onPeers:(f,onClose)=>{subs.push(f);if(onClose)closers.push(onClose);return()=>{}},
@@ -914,15 +914,21 @@ function peerRoom(){const P=window.peerjs&&window.peerjs.Peer;if(!P)return null;
   peer.on('error',e=>{const t=e&&e.type;if(!done)fail({code:t==='unavailable-id'?'taken':t==='peer-unavailable'?'not_found':(t||'error')});else if(t==='network'||t==='server-error'||t==='socket-error'){}});
   peer.on('open',id=>{me=id;
    if(role==='h'){done=true;clearTimeout(to);
-     peer.on('connection',c=>{c.on('open',()=>{if(conns.size>=3){c.send(JSON.stringify({t:'full'}));setTimeout(()=>c.close(),300);return}conns.set(c.peer,c);seenT.set(c.peer,Date.now());flush()});
-      c.on('data',d=>{seenT.set(c.peer,Date.now());let m;try{m=JSON.parse(d)}catch(e){return}if(m.t==='p'){upd(c.peer,m.p);flush()}});
+     /* 満員の通知は、相手側のチャンネルが開くより先に送られることがある。300msで切ると通知が届かないまま
+        切断だけが伝わり、5人目の画面には満員ではなく経路不良(no_route)が出てしまう。届くだけの猶予を置く。
+        また、満員で断った相手からの presence を取り込むと、ホストのメンバー欄に幽霊が出るので ok で弾く。 */
+     peer.on('connection',c=>{let ok=false;
+      c.on('open',()=>{if(conns.size>=3){c.send(JSON.stringify({t:'full'}));setTimeout(()=>{try{c.close()}catch(e){}},12000);return}ok=true;conns.set(c.peer,c);seenT.set(c.peer,Date.now());flush()});
+      c.on('data',d=>{if(!ok)return;seenT.set(c.peer,Date.now());let m;try{m=JSON.parse(d)}catch(e){return}if(m.t==='p'){upd(c.peer,m.p);flush()}});
       const bye=()=>{conns.delete(c.peer);gone(c.peer);flush()};c.on('close',bye);c.on('error',bye)});
      res(api)}
    else{hub=peer.connect(PID(code),{reliable:true});
      /* hubT は「ホストから最後に受信した時刻」。繋がるまでの待ち時間を数えてしまうと、
         経路確立に7秒以上かかった回線で、開いた直後に無通信と誤判定して自分で切ってしまう。開いた時点で測り直す。 */
      hub.on('open',()=>{done=true;clearTimeout(to);hubT=Date.now();flush();res(api)});
-     hub.on('data',d=>{hubT=Date.now();rx=true;let m;try{m=JSON.parse(d)}catch(e){return}if(m.t==='full'){fail({code:'full'});return}
+     /* 満員の通知はこちらのDataChannelが開いた後に届くため、この時点で done は既に true。
+        fail() は done を見て何もしないので、入室前なら従来どおり reject、入室後は理由を付けて閉じて伝える。 */
+     hub.on('data',d=>{hubT=Date.now();rx=true;let m;try{m=JSON.parse(d)}catch(e){return}if(m.t==='full'){if(!done)fail({code:'full'});else{clearInterval(hb);closeAll('full');try{peer.destroy()}catch(_){}}return}
        if(m.t==='all'){const seen=new Set();for(const [id,p] of m.l){seen.add(id);upd(id,p)}for(const id of [...pres.keys()])if(!seen.has(id))gone(id)}});
      /* シグナリング上にホストが居なければ peer の 'peer-unavailable' が先に出て not_found になる。
         ここまで来た=ホストには届いているので、開く前に切れたら経路(ICE)の失敗として区別する。 */
@@ -947,7 +953,7 @@ async function netJoin(code,role){if(!ROOM){netMsg('この表示ではオンラ�
       :'部屋に入れませんでした('+c+')。少し待ってもう一度試してください。');return}
   Object.assign(NET,{on:true,role,code,goN:0,lastGo:-1,go:null,msg:''});
   NR.presence({nm:netName(),role,go:null,st:null,gn:null}).catch(()=>{});
-  NR.onPeers(netPeers,()=>{if(S&&S.net&&!S.over)end(false,'オンラインの接続が切れた。');NET.on=false;NR=null;netMsg('接続が切れました。')});
+  NR.onPeers(netPeers,why=>{if(S&&S.net&&!S.over)end(false,'オンラインの接続が切れた。');NET.on=false;NR=null;netMsg(why==='full'?'部屋が満員です(最大4人)。':'接続が切れました。')});
   menu()}
 function netCreate(){netJoin('bh-'+(1000+Math.floor(rnd()*9000)),'h')}
 async function netLeave(){try{if(NR)await NR.leave()}catch(e){}NR=null;Object.assign(NET,{on:false,role:null,go:null,msg:''});menu()}
